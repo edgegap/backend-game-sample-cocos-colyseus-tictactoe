@@ -25,6 +25,7 @@ Verified on 2026-10-29: two Node bots matched through the matchmaker and finishe
 - `Server/src/rooms/tictactoe.ts`: upstream room plus `playerJoined()` / `playerLeft()` and `endMatch()` (lock, show the result for 5 s, disconnect, `selfStop`).
 - `Server/src/index.ts`: Colyseus 0.17 entry; playground and monitor only off Edgegap.
 - `extensions/edgegap-extension/`: the [Edgegap Cocos extension](https://github.com/edgegap/buildtool-cocos-plugin) (build, test, upload, deploy); its settings for this project are in `settings/v2/packages/edgegap-extension.json`.
+- `scripts/edgegap-setup.mjs`: registry, image, app version and matchmaker through the API (see below).
 - `Server/Dockerfile` (the extension builds it), `Server/scripts/e2e.mjs` (bots), `Server/scripts/edgegap-deploy.mjs` (one direct deployment from a script).
 - `assets/scripts/edgegap/Matchmaker.ts`, `joinWithRetry.ts`: matchmaker ticket client and the first-join retry (a fresh deployment answers 502 for a few seconds).
 - `assets/scripts/SceneManager.ts`: picks where to connect, and the Colyseus 0.17 state callbacks.
@@ -38,18 +39,55 @@ cd Server && npm install && npm start
 
 Open the project in Cocos Creator 3.8.8 and run the preview (`localhost:7456`) in two browser tabs. `node scripts/e2e.mjs` plays a game with two bots against the local server.
 
-## Host it on Edgegap
+## Set up with the API
 
-Needs Docker Desktop running.
+One script does it all on your own Edgegap account with API v3, no dashboard steps: registry, short-lived push credentials, `docker build` + push of `Server/` (tagged with the UTC build time), app + app version (port **2567**, protocol **WS**, TLS Upgrade on), the matchmaker from `edgegap/matchmaker-config.json` (free tier), start, and the URL + token.
 
-1. In Cocos Creator: **Extension → Edgegap → Open Panel** (if it isn't in the menu: Extension Manager → Project → enable `edgegap-extension`).
-2. **1. Sign in**: **Get a token** (one-click sign-in), paste it, **Verify and sign in**.
-3. **2. Server** is preset for this project: folder `Server`, image `cocos-tictactoe`, port `2567`, **WS**, **TLS Upgrade** on, port name `gameport`. Click **Now** for a fresh tag.
-4. **3. Build and test locally**: **Build image**, then **Run locally** and play the preview against `ws://localhost:2567` if you like; **Stop local**.
-5. **4. Upload**: application `cocos-tictactoe`, **Push image and create version**.
-6. Optional, **5. Deploy a test server**: **Deploy near me**, then open the web build with `?server=<the wss:// URL>` in two tabs, or run `cd Server && node scripts/e2e.mjs --server=<the wss:// URL>`; **Stop server**.
-7. Matchmaker → Create → paste `edgegap/matchmaker-config.json` (set `application.version` to the tag you uploaded, add every origin that serves the web build to `allowed_cors_origins`) → Create and Start. Copy the API URL and Auth Token.
-8. Check with two bots: `cd Server && node scripts/e2e.mjs --mm=<API URL> --mm-token=<Auth Token>`.
+```bash
+export EDGEGAP_API_TOKEN="token <your API token>"   # Edgegap dashboard > Account > API tokens
+node scripts/edgegap-setup.mjs                      # needs Node.js 22 and Docker
+```
+
+```powershell
+$env:EDGEGAP_API_TOKEN = "token <your API token>"
+node scripts/edgegap-setup.mjs
+```
+
+It is idempotent (reuses the registry, the app and a matchmaker with the same `--name`), prints the matchmaker **URL** and **token** without writing them to any tracked file, and takes `--app`, `--name`, `--version`, `--origin <page origin>` (added to `allowed_cors_origins`: add every origin that serves the web build), `--skip-image`, `--image-only` and `--delete` (stop and remove the matchmaker). A free account has up to 3 matchmakers.
+
+Check it with two bots:
+
+```bash
+cd Server && node scripts/e2e.mjs --mm=<API URL> --mm-token=<Auth Token>
+```
+
+The same calls by hand (`API=https://api.edgegap.com`, `H="Authorization: $EDGEGAP_API_TOKEN"`):
+
+```bash
+# 1. Registry (created if missing, safe to repeat): host + project
+curl -s -X POST -H "$H" $API/v3/container-registry
+# 2. Short-lived push login (24 h): returns id, username, secret
+curl -s -X POST -H "$H" -H "Content-Type: application/json" -d '{"label":"cocos-tictactoe"}' $API/v3/container-registry/short-lived-credentials
+# 3. Log in, build, push (the secret from step 2 goes through stdin)
+echo "<secret>" | docker login registry.edgegap.com -u "<username>" --password-stdin
+docker build --platform linux/amd64 -t registry.edgegap.com/<project>/cocos-tictactoe:<YYYYMMDD-HHMM> Server
+docker push registry.edgegap.com/<project>/cocos-tictactoe:<YYYYMMDD-HHMM>
+# 4. Delete the login
+curl -s -X DELETE -H "$H" $API/v3/container-registry/short-lived-credentials/<id>
+# 5. App and version
+curl -s -X POST -H "$H" -H "Content-Type: application/json" -d '{"name":"cocos-tictactoe","is_active":true,"image":""}' $API/v1/app
+curl -s -X POST -H "$H" -H "Content-Type: application/json" $API/v1/app/cocos-tictactoe/version -d '{
+  "name":"<YYYYMMDD-HHMM>","docker_repository":"registry.edgegap.com","docker_image":"<project>/cocos-tictactoe",
+  "docker_tag":"<YYYYMMDD-HHMM>","registry_profile":"Edgegap","req_cpu":256,"req_memory":512,"max_duration":60,
+  "time_to_deploy":120,"ports":[{"name":"gameport","port":2567,"protocol":"WS","to_check":true,"tls_upgrade":true}]}'
+# 6. Matchmaker: set application.version in edgegap/matchmaker-config.json to the tag, then
+curl -s -X POST -H "$H" -H "Content-Type: application/json" $API/v3/managed-services/matchmaking/instances \
+  -d '{"name":"cocos-tictactoe","description":"Cocos Tic Tac Toe","tier":"free","location":null,"service_version":"3.3.3","config":<contents of edgegap/matchmaker-config.json>}'
+curl -s -X POST -H "$H" $API/v3/managed-services/matchmaking/instances/<id>/start
+curl -s -H "$H" $API/v3/managed-services/matchmaking/instances/<id>/access   # url + token
+```
+
+Prefer the editor? **Extension → Edgegap → Open Panel** in Cocos Creator does the build and upload with the same API calls (the dashboard works as well).
 
 ## Point the Cocos client at it
 
@@ -71,5 +109,5 @@ Play against a bot: open the web build, click to start, then run `node scripts/e
 - **`systemEvent`** is deprecated in 3.8: input uses `input.on(Input.EventType.MOUSE_DOWN / TOUCH_START)`.
 - **Background tabs.** A Cocos web build in a hidden tab doesn't run frames, so it never loads its scene or answers its turn; test with the tab in front.
 - **First join after matchmaking** gets `Bad Gateway` for a few seconds: `joinWithRetry` retries 10 times, 2 s apart.
-- **Building by hand** instead of the extension: `docker build --platform linux/amd64 -t registry.edgegap.com/<project>/cocos-tictactoe:<YYYYMMDD-HHMM> Server`, push, then create the version in the dashboard with the same port settings and the Container Registry login.
+- **Building by hand** instead of the extension: `docker build --platform linux/amd64 -t registry.edgegap.com/<project>/cocos-tictactoe:<YYYYMMDD-HHMM> Server`, push, then create the version with the same port settings (`scripts/edgegap-setup.mjs --skip-image` does the app, version and matchmaker for an image you pushed).
 - **Headless builds:** `CocosCreator.exe --project <path> --build "platform=web-desktop;debug=true"`; exit code 36 is a successful build.
